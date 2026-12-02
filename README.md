@@ -39,13 +39,17 @@ Reproducible via `npm run bench`. Token counts are **estimates** computed as `ce
 Requires **Node.js `^22.13.0 || >=24.0.0`** (zero runtime dependencies; uses flag-free built-in `node:crypto`, `node:http`, and `node:sqlite`).
 
 ```bash
+npx @pallattu/aegwire demo
+```
+
+Or from the repository:
+
+```bash
 npm install
 npm test       # runs all 7 conformance categories, MCP 2025-06-18 bridge, and SQLite/HTTP tests
 npm run demo   # runs the cross-process HTTP + SQLite durable demo locally
 npm run bench  # runs fair head-to-head benchmark vs MCP 2025-06-18
 ```
-
-*(Once published to npm, the demo will also be runnable via `npx aegwire demo`; until then, use `npm run demo` locally.)*
 
 ### What `npm run demo` Demonstrates
 1. **Separate OS processes over HTTP:** Agent and Executor run in independent Node processes.
