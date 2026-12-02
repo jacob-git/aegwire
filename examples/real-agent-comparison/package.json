@@ -1,0 +1,11 @@
+{
+  "name": "aegwire-real-agent-comparison",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node --no-warnings run-comparison.mjs"
+  },
+  "dependencies": {
+    "@pallattu/aegwire": "^0.1.0"
+  }
+}

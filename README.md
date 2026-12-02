@@ -58,6 +58,11 @@ npm run bench  # runs fair head-to-head benchmark vs MCP 2025-06-18
 4. **Restart-safe mutation replay:** Retrying a committed refund after an Executor restart returns `replayed: true` with 0 duplicate writes and passes offline Evidence Bundle verification.
 5. **Fail-closed crash recovery:** A hard Executor crash after a downstream write transitions `pending` to `outcome_unknown` on restart and prevents blind re-execution.
 
+## Examples (Using the Published `@pallattu/aegwire` Package)
+
+- **[examples/wrap-existing-mcp](./examples/wrap-existing-mcp):** Minimal example wrapping an existing MCP `2025-06-18` server behind an `aegWire` HTTP Executor with automatic `ref://` PII isolation.
+- **[examples/real-agent-comparison](./examples/real-agent-comparison):** End-to-end 4-step workflow (`discover -> export -> analyze -> update + retry`) running over real HTTP MCP `2025-06-18` and `aegWire` servers across cold/warm caches, comparing model tokens (supports live `OPENAI_API_KEY` or deterministic local driver), HTTP wire bytes, round trips, latency, and duplicate-write safety on retry.
+
 ## Specification and Status
 
 Read the full v0.1 specification in [SPEC.md](./SPEC.md).
