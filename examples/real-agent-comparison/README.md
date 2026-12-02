@@ -1,11 +1,11 @@
 # Real Agent Workflow Comparison: MCP 2025-06-18 vs aegWire v0.1
 
-Runs the exact same 4-step agent task over **real HTTP MCP `2025-06-18` and `aegWire` servers** (using the published `@pallattu/aegwire` package):
+Runs the exact same 4-step agent task over **real HTTP MCP `2025-06-18` and `aegWire` servers** (using the published `@pallattu/aegwire` package) across repeated runs, reporting prompt/completion/total tokens, HTTP wire bytes, round trips, p50/p95 latency, task success rate, and retry write counts across **four** baselines:
 
-1. Discover tools from a 50-tool enterprise catalog (3 workflow tools + 47 distractors)
-2. Export 1,200 Q4 customer invoices (containing PII)
-3. Analyze overdue invoices for `acct_42`
-4. Update `acct_42` status to `escalated` (followed by a simulated dropped-response retry)
+1. `MCP (all-schemas, inline)` — non-idempotent baseline exposing all 50 schemas upfront
+2. `MCP (smart-cache + resource_link)` — non-idempotent optimized MCP client
+3. `MCP (smart-cache + resource_link + app-idemp)` — optimized MCP client with application-level idempotency keys
+4. `aegWire v0.1` — progressive discovery (`discover.index` -> `discover.schema`), compact model projection, `ref://` Data Plane, Ed25519 tokens/receipts, and SQLite durable idempotency
 
 ## Run
 
@@ -13,9 +13,9 @@ Requires Node.js `^22.13.0 || >=24.0.0`.
 
 ```bash
 npm install
-# Deterministic local agent driver (no API key required):
+# Deterministic local driver (5 runs, est_bytes_div_4):
 npm start
 
-# Or run with a live LLM (measures actual API-reported token usage):
-OPENAI_API_KEY=sk-... npm start
+# Live LLM comparison (reports exact API prompt/completion tokens, 3 runs):
+OPENAI_API_KEY=sk-... RUNS=3 npm start
 ```

@@ -10,8 +10,6 @@ import {
   FileDataPlaneStore,
   generateEd25519KeyPair,
   isDataRef,
-  projectDescriptorForModel,
-  projectDiscoveryIndexForModel,
   projectReceiptForModel,
   resolveModelArgsToWireArgs,
   SqliteStateStore,
@@ -29,12 +27,28 @@ function estTokens(obj) {
   return Math.ceil(Buffer.byteLength(JSON.stringify(obj), "utf8") / 4);
 }
 
+function percentile(values, p) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
+  return Number(sorted[idx].toFixed(2));
+}
+
 /**
- * Optional real LLM tool-selector (OpenAI Chat Completions via native fetch).
- * Set OPENAI_API_KEY to use a live LLM (reports exact model-reported prompt/completion tokens).
- * Without an API key, runs a deterministic local agent policy over the same model-visible context.
+ * Compact model-facing projection of an aegWire receipt:
+ * omits repeated capabilityId/status wrapper keys on committed outputs so the model
+ * sees only the result payload (with DataRefs projected to { ref, summary }).
  */
-async function callModel({ tools, messages, mode }) {
+function compactReceiptForModel(receipt) {
+  const proj = projectReceiptForModel(receipt);
+  if (proj.error) return { error: proj.error };
+  const out = proj.output ?? {};
+  if (out.data && typeof out.data === "object" && "ref" in out.data) {
+    return { ref: out.data.ref, summary: out.data.summary };
+  }
+  return out;
+}
+
+async function callModel({ tools, messages, mode, includeIdempotencyKey = false }) {
   const apiKey = process.env.OPENAI_API_KEY;
   if (apiKey) {
     const model = process.env.OPENAI_MODEL || "gpt-4o-mini";
@@ -72,98 +86,80 @@ async function callModel({ tools, messages, mode }) {
           }
         : null,
       content: msg.content ?? "",
-      reportedTokens: data.usage?.total_tokens ?? null,
-      estPromptTokens: estTokens({ tools, messages }),
+      promptTokens: data.usage?.prompt_tokens ?? estTokens({ tools, messages }),
+      completionTokens: data.usage?.completion_tokens ?? 0,
       tokenSource: "api_reported",
     };
   }
 
-  // Deterministic local agent policy inspecting only the model-visible messages + tool catalog
-  const estPromptTokens = estTokens({ tools, messages });
+  const promptTokens = estTokens({ tools, messages });
   const toolNames = new Set(tools.map((t) => t.name));
   const lastToolMsg = [...messages].reverse().find((m) => m.role === "tool");
 
-  if (!lastToolMsg) {
-    // Step 1: discover/select export tool
-    if (toolNames.has("discover_schema")) {
-      return {
-        toolCall: {
-          name: "discover_schema",
-          args: {
-            capabilityIds: [
-              "crm_export_invoices",
-              "analytics_sum_overdue",
-              "billing_update_account_status",
-            ],
-          },
-        },
-        content: "",
-        reportedTokens: null,
-        estPromptTokens,
-        tokenSource: "est_bytes_div_4",
-      };
-    }
-    return {
-      toolCall: { name: "crm_export_invoices", args: { quarter: "2026-Q4" } },
-      content: "",
-      reportedTokens: null,
-      estPromptTokens,
-      tokenSource: "est_bytes_div_4",
-    };
-  }
+  let toolCall = null;
+  let content = "";
 
-  const parsed = JSON.parse(lastToolMsg.content);
-  if (parsed.hydrated) {
-    return {
-      toolCall: { name: "crm_export_invoices", args: { quarter: "2026-Q4" } },
-      content: "",
-      reportedTokens: null,
-      estPromptTokens,
-      tokenSource: "est_bytes_div_4",
-    };
-  }
-  if (parsed.rows || parsed.resourceUri || parsed.output?.data?.ref) {
-    const invoiceArg =
-      parsed.output?.data?.ref ?? parsed.resourceUri ?? parsed;
-    return {
-      toolCall: {
+  if (!lastToolMsg) {
+    if (toolNames.has("discover_schema")) {
+      toolCall = {
+        name: "discover_schema",
+        args: {
+          ids: [
+            "crm_export_invoices",
+            "analytics_sum_overdue",
+            "billing_update_account_status",
+          ],
+        },
+      };
+    } else {
+      toolCall = { name: "crm_export_invoices", args: { quarter: "2026-Q4" } };
+    }
+  } else {
+    const parsed = JSON.parse(lastToolMsg.content);
+    if (parsed.hydrated) {
+      toolCall = { name: "crm_export_invoices", args: { quarter: "2026-Q4" } };
+    } else if (parsed.rows || parsed.resourceUri || parsed.ref) {
+      const invoiceArg = parsed.ref ?? parsed.resourceUri ?? parsed;
+      toolCall = {
         name: "analytics_sum_overdue",
         args: { accountId: "acct_42", invoices: invoiceArg },
-      },
-      content: "",
-      reportedTokens: null,
-      estPromptTokens,
-      tokenSource: "est_bytes_div_4",
-    };
-  }
-  const overdueCents =
-    parsed.totalOverdueCents ?? parsed.output?.totalOverdueCents;
-  if (typeof overdueCents === "number") {
-    return {
-      toolCall: {
+      };
+    } else if (typeof parsed.totalOverdueCents === "number") {
+      toolCall = {
         name: "billing_update_account_status",
-        args: { accountId: "acct_42", status: "escalated", overdueCents },
-      },
-      content: "",
-      reportedTokens: null,
-      estPromptTokens,
-      tokenSource: "est_bytes_div_4",
-    };
+        args: {
+          accountId: "acct_42",
+          status: "escalated",
+          overdueCents: parsed.totalOverdueCents,
+          ...(includeIdempotencyKey ? { idempotencyKey: "idem_mcp_app_1" } : {}),
+        },
+      };
+    } else {
+      content = `Escalated acct_42 (mode=${mode}).`;
+    }
   }
+
+  const completionTokens = estTokens(toolCall ?? content);
   return {
-    toolCall: null,
-    content: `Completed escalation for acct_42 (mode=${mode}).`,
-    reportedTokens: null,
-    estPromptTokens,
+    toolCall,
+    content,
+    promptTokens,
+    completionTokens,
     tokenSource: "est_bytes_div_4",
   };
 }
 
-async function runMcpWorkflow({ useResourceLink, smartCache, cacheMode }) {
-  const mcp = await startRealMcpHttpServer({ useResourceLink });
+async function runSingleMcp({
+  useResourceLink,
+  smartCache,
+  appIdempotency,
+  cacheMode,
+}) {
+  const mcp = await startRealMcpHttpServer({ useResourceLink, appIdempotency });
   let httpBytes = 0;
   let roundTrips = 0;
-  let totalTokens = 0;
+  let promptTokens = 0;
+  let completionTokens = 0;
   let tokenSource = "est_bytes_div_4";
   let piiBytesInModel = 0;
   let rpcId = 1;
@@ -188,7 +184,6 @@ async function runMcpWorkflow({ useResourceLink, smartCache, cacheMode }) {
     const listRes = await postRpc("tools/list");
     allTools = listRes.tools;
   } else {
-    // Warm smart-cache: client already cached tools/list
     allTools = buildSharedCatalog().map((t) => ({
       name: t.name,
       description: t.description,
@@ -196,7 +191,24 @@ async function runMcpWorkflow({ useResourceLink, smartCache, cacheMode }) {
     }));
   }
 
-  const exposedTools = smartCache ? allTools.slice(0, 3) : allTools;
+  // If app-level idempotency is enabled, expose idempotencyKey in update schema
+  const exposedTools = (smartCache ? allTools.slice(0, 3) : allTools).map((t) => {
+    if (appIdempotency && t.name === "billing_update_account_status") {
+      return {
+        ...t,
+        inputSchema: {
+          ...t.inputSchema,
+          required: [...(t.inputSchema.required ?? []), "idempotencyKey"],
+          properties: {
+            ...t.inputSchema.properties,
+            idempotencyKey: { type: "string" },
+          },
+        },
+      };
+    }
+    return t;
+  });
+
   const messages = [{ role: "user", content: TASK_PROMPT }];
   let finalSuccess = false;
   let lastUpdateArgs = null;
@@ -206,9 +218,11 @@ async function runMcpWorkflow({ useResourceLink, smartCache, cacheMode }) {
       tools: exposedTools,
       messages,
       mode: smartCache ? "mcp-smart" : "mcp-all",
+      includeIdempotencyKey: appIdempotency,
     });
     tokenSource = turn.tokenSource;
-    totalTokens += turn.reportedTokens ?? turn.estPromptTokens;
+    promptTokens += turn.promptTokens;
+    completionTokens += turn.completionTokens;
     if (!turn.toolCall) {
       finalSuccess = true;
       break;
@@ -237,7 +251,7 @@ async function runMcpWorkflow({ useResourceLink, smartCache, cacheMode }) {
     messages.push({ role: "tool", content: modelContent });
   }
 
-  // Simulate dropped-response retry on the mutating update call
+  // Simulated dropped-response retry on the mutating update call
   if (lastUpdateArgs) {
     await postRpc("tools/call", {
       name: "billing_update_account_status",
@@ -245,16 +259,14 @@ async function runMcpWorkflow({ useResourceLink, smartCache, cacheMode }) {
     });
   }
 
-  const latencyMs = Number((performance.now() - t0).toFixed(2));
+  const latencyMs = performance.now() - t0;
   const writesAfterRetry = mcp.getUpdateWrites();
   await mcp.close();
 
   return {
-    strategy: smartCache
-      ? "MCP 2025-06-18 (smart-cache + resource_link)"
-      : "MCP 2025-06-18 (all-schemas, inline)",
-    cache: cacheMode,
-    tokens: totalTokens,
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + completionTokens,
     tokenSource,
     httpBytes,
     roundTrips,
@@ -262,10 +274,11 @@ async function runMcpWorkflow({ useResourceLink, smartCache, cacheMode }) {
     taskSuccess: finalSuccess,
     writesAfterRetry,
     fixturePiiInModel: piiBytesInModel,
+    transcriptBytes: Buffer.byteLength(JSON.stringify({ tools: exposedTools, messages }), "utf8"),
   };
 }
 
-async function runAegWireWorkflow({ cacheMode }) {
+async function runSingleAegWire({ cacheMode }) {
   const dir = mkdtempSync(join(tmpdir(), "aegwire-cmp-"));
   const dbPath = join(dir, "state.sqlite");
   const dpDir = join(dir, "dp");
@@ -324,7 +337,7 @@ async function runAegWireWorkflow({ cacheMode }) {
             bytes: fixtureBytes,
             contentType: "application/json",
             sensitivity: "pii",
-            summary: `1,200 Q4 invoices (${fixtureBytes.byteLength} bytes, PII isolated in Data Plane)`,
+            summary: `1,200 Q4 invoices (${fixtureBytes.byteLength} bytes)`,
             now: ctx.now,
           });
           return { data: ref };
@@ -367,11 +380,11 @@ async function runAegWireWorkflow({ cacheMode }) {
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  const rawClient = new AegWireHttpClient(baseUrl, { "x-caller-token": "cmp-secret" });
+  const rawClient = new AegWireHttpClient(`http://127.0.0.1:${port}`, {
+    "x-caller-token": "cmp-secret",
+  });
   const authority = new Authority(issuerId, authKey, trustStore);
 
-  // Measure real HTTP bytes via wrapper
   const metered = async (fn, reqObj) => {
     httpBytes += Buffer.byteLength(JSON.stringify(reqObj), "utf8");
     const res = await fn();
@@ -381,44 +394,45 @@ async function runAegWireWorkflow({ cacheMode }) {
   };
 
   const t0 = performance.now();
-  let totalTokens = 0;
+  let promptTokens = 0;
+  let completionTokens = 0;
   let tokenSource = "est_bytes_div_4";
   const knownRefs = new Map();
   const hydratedMap = new Map();
 
-  let modelTools = [];
+  // Runtime progressive discovery: fetch compact index (filtered/top-k) and hydrate selected schemas
+  // before entering the model loop, matching how smart-cache MCP exposes only relevant tools to the model.
+  let selectedIds;
   if (cacheMode === "cold") {
     const idx = await metered(() => rawClient.discoverIndex({ limit: 50 }), { limit: 50 });
-    const projectedIdx = projectDiscoveryIndexForModel(idx.payload.capabilities);
-    modelTools = [
-      {
-        name: "discover_schema",
-        description: `Hydrate full schemas from index: ${JSON.stringify(projectedIdx)}`,
-        inputSchema: {
-          type: "object",
-          required: ["capabilityIds"],
-          properties: { capabilityIds: { type: "array", items: { type: "string" } } },
-        },
-      },
-    ];
-  } else {
-    const sc = await metered(
-      () =>
-        rawClient.discoverSchema([
-          "crm_export_invoices",
-          "analytics_sum_overdue",
-          "billing_update_account_status",
-        ]),
-      { capabilityIds: 3 }
-    );
+    selectedIds = idx.payload.capabilities
+      .filter((c) =>
+        /invoice|overdue|billing/i.test(`${c.id} ${c.summary}`)
+      )
+      .map((c) => c.id);
+    const sc = await metered(() => rawClient.discoverSchema(selectedIds), {
+      capabilityIds: selectedIds,
+    });
     for (const s of sc.payload.schemas) {
       hydratedMap.set(s.descriptorBody.id, s);
-      modelTools.push({
-        name: s.descriptorBody.id,
-        ...projectDescriptorForModel(s.descriptorBody),
-      });
+    }
+  } else {
+    selectedIds = [
+      "crm_export_invoices",
+      "analytics_sum_overdue",
+      "billing_update_account_status",
+    ];
+    for (const id of selectedIds) {
+      const sc = executor.discoverSchema({ capabilityIds: [id] });
+      hydratedMap.set(id, sc.payload.schemas[0]);
     }
   }
+
+  // Clean model-facing tool projection (no duplicated id/name keys)
+  const modelTools = selectedIds.map((id) => {
+    const d = hydratedMap.get(id).descriptorBody;
+    return { name: d.id, description: d.description, inputSchema: d.inputSchema };
+  });
 
   const messages = [{ role: "user", content: TASK_PROMPT }];
   let finalSuccess = false;
@@ -427,28 +441,14 @@ async function runAegWireWorkflow({ cacheMode }) {
   for (let step = 0; step < 6; step++) {
     const turn = await callModel({ tools: modelTools, messages, mode: "aegwire" });
     tokenSource = turn.tokenSource;
-    totalTokens += turn.reportedTokens ?? turn.estPromptTokens;
+    promptTokens += turn.promptTokens;
+    completionTokens += turn.completionTokens;
     if (!turn.toolCall) {
       finalSuccess = true;
       break;
     }
 
     const { name, args } = turn.toolCall;
-    if (name === "discover_schema") {
-      const sc = await metered(() => rawClient.discoverSchema(args.capabilityIds), args);
-      modelTools = [];
-      for (const s of sc.payload.schemas) {
-        hydratedMap.set(s.descriptorBody.id, s);
-        modelTools.push({
-          name: s.descriptorBody.id,
-          ...projectDescriptorForModel(s.descriptorBody),
-        });
-      }
-      messages.push({ role: "assistant", content: JSON.stringify(turn.toolCall) });
-      messages.push({ role: "tool", content: JSON.stringify({ hydrated: args.capabilityIds }) });
-      continue;
-    }
-
     const hydrated = hydratedMap.get(name);
     const wireArgs = resolveModelArgsToWireArgs(args, knownRefs);
     const isMutating = hydrated.descriptorBody.effectClass === "mutating";
@@ -490,7 +490,6 @@ async function runAegWireWorkflow({ cacheMode }) {
     const resp = await metered(() => rawClient.commit(commitPayload), commitPayload);
     const receipt = resp.payload.receipt;
 
-    // Cache any returned DataRef handles in runtime state
     if (receipt.receiptBody.result) {
       for (const v of Object.values(receipt.receiptBody.result)) {
         if (isDataRef(v)) knownRefs.set(v.uri, v);
@@ -500,24 +499,24 @@ async function runAegWireWorkflow({ cacheMode }) {
     messages.push({ role: "assistant", content: JSON.stringify(turn.toolCall) });
     messages.push({
       role: "tool",
-      content: JSON.stringify(projectReceiptForModel(receipt)),
+      content: JSON.stringify(compactReceiptForModel(receipt)),
     });
   }
 
-  // Simulate dropped-response retry on the mutating update call
+  // Simulated dropped-response retry on the mutating update call
   if (lastMutatingCommit) {
     await metered(() => rawClient.commit(lastMutatingCommit), lastMutatingCommit);
   }
 
-  const latencyMs = Number((performance.now() - t0).toFixed(2));
+  const latencyMs = performance.now() - t0;
   await new Promise((r) => server.close(r));
   store.close();
   rmSync(dir, { recursive: true, force: true });
 
   return {
-    strategy: "aegWire v0.1 (progressive + ref:// + Ed25519 + SQLite)",
-    cache: cacheMode,
-    tokens: totalTokens,
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + completionTokens,
     tokenSource,
     httpBytes,
     roundTrips,
@@ -525,24 +524,67 @@ async function runAegWireWorkflow({ cacheMode }) {
     taskSuccess: finalSuccess,
     writesAfterRetry: updateWrites,
     fixturePiiInModel: 0,
+    transcriptBytes: Buffer.byteLength(JSON.stringify({ tools: modelTools, messages }), "utf8"),
+  };
+}
+
+async function aggregate(strategy, cache, runs, fn) {
+  const samples = [];
+  for (let i = 0; i < runs; i++) {
+    samples.push(await fn());
+  }
+  const last = samples[samples.length - 1];
+  const successes = samples.filter((s) => s.taskSuccess).length;
+  return {
+    strategy,
+    cache,
+    runs,
+    successRate: `${successes}/${runs}`,
+    promptTokens: Math.round(samples.reduce((s, x) => s + x.promptTokens, 0) / runs),
+    compTokens: Math.round(samples.reduce((s, x) => s + x.completionTokens, 0) / runs),
+    totalTokens: Math.round(samples.reduce((s, x) => s + x.totalTokens, 0) / runs),
+    httpBytes: last.httpBytes,
+    roundTrips: last.roundTrips,
+    p50Ms: percentile(samples.map((s) => s.latencyMs), 50),
+    p95Ms: percentile(samples.map((s) => s.latencyMs), 95),
+    writesAfterRetry: last.writesAfterRetry,
+    piiInModel: last.fixturePiiInModel,
+    transcriptBytes: last.transcriptBytes,
   };
 }
 
 async function main() {
+  const runs = Number(process.env.RUNS || (process.env.OPENAI_API_KEY ? "3" : "5"));
   const modeLabel = process.env.OPENAI_API_KEY
-    ? `LIVE LLM (${process.env.OPENAI_MODEL || "gpt-4o-mini"})`
-    : "Deterministic local agent (set OPENAI_API_KEY for live model-reported tokens)";
+    ? `LIVE LLM (${process.env.OPENAI_MODEL || "gpt-4o-mini"}, tokenSource=api_reported)`
+    : "Deterministic local agent (tokenSource=est_bytes_div_4; set OPENAI_API_KEY for live model-reported tokens)";
+
   console.log(`=== Real Agent Workflow Comparison: MCP 2025-06-18 vs aegWire v0.1 ===`);
   console.log(`Agent driver: ${modeLabel}`);
-  console.log(`Workflow: discover (50-tool catalog) -> export 1,200 PII invoices -> sum overdue -> update account + retry\n`);
+  console.log(`Workflow: 50-tool catalog -> export 1,200 PII invoices -> sum overdue -> update account + retry (runs=${runs})\n`);
 
   const rows = [
-    await runMcpWorkflow({ useResourceLink: false, smartCache: false, cacheMode: "cold" }),
-    await runMcpWorkflow({ useResourceLink: true, smartCache: true, cacheMode: "cold" }),
-    await runAegWireWorkflow({ cacheMode: "cold" }),
-    await runMcpWorkflow({ useResourceLink: false, smartCache: false, cacheMode: "warm" }),
-    await runMcpWorkflow({ useResourceLink: true, smartCache: true, cacheMode: "warm" }),
-    await runAegWireWorkflow({ cacheMode: "warm" }),
+    await aggregate("MCP (all-schemas, inline)", "cold", runs, () =>
+      runSingleMcp({ useResourceLink: false, smartCache: false, appIdempotency: false, cacheMode: "cold" })
+    ),
+    await aggregate("MCP (smart-cache + resource_link)", "cold", runs, () =>
+      runSingleMcp({ useResourceLink: true, smartCache: true, appIdempotency: false, cacheMode: "cold" })
+    ),
+    await aggregate("MCP (smart-cache + resource_link + app-idemp)", "cold", runs, () =>
+      runSingleMcp({ useResourceLink: true, smartCache: true, appIdempotency: true, cacheMode: "cold" })
+    ),
+    await aggregate("aegWire v0.1 (progressive + ref:// + Ed25519)", "cold", runs, () =>
+      runSingleAegWire({ cacheMode: "cold" })
+    ),
+    await aggregate("MCP (smart-cache + resource_link)", "warm", runs, () =>
+      runSingleMcp({ useResourceLink: true, smartCache: true, appIdempotency: false, cacheMode: "warm" })
+    ),
+    await aggregate("MCP (smart-cache + resource_link + app-idemp)", "warm", runs, () =>
+      runSingleMcp({ useResourceLink: true, smartCache: true, appIdempotency: true, cacheMode: "warm" })
+    ),
+    await aggregate("aegWire v0.1 (progressive + ref:// + Ed25519)", "warm", runs, () =>
+      runSingleAegWire({ cacheMode: "warm" })
+    ),
   ];
 
   console.table(rows);

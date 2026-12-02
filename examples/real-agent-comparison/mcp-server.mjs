@@ -105,10 +105,14 @@ export function buildFixtureInvoices() {
  * - tools/call (inline mode OR resource_link mode)
  * - resources/read
  */
-export async function startRealMcpHttpServer({ useResourceLink = false } = {}) {
+export async function startRealMcpHttpServer({
+  useResourceLink = false,
+  appIdempotency = false,
+} = {}) {
   const catalog = buildSharedCatalog();
   const fixture = buildFixtureInvoices();
   const resources = new Map();
+  const idempotencyCache = new Map();
   let updateWrites = 0;
 
   const server = createServer(async (req, res) => {
@@ -185,17 +189,28 @@ export async function startRealMcpHttpServer({ useResourceLink = false } = {}) {
           structuredContent: out,
         };
       } else if (name === "billing_update_account_status") {
-        updateWrites += 1;
-        const out = {
-          accountId: args.accountId,
-          status: args.status,
-          overdueCents: args.overdueCents,
-          writeNumber: updateWrites,
-        };
-        result = {
-          content: [{ type: "text", text: JSON.stringify(out) }],
-          structuredContent: out,
-        };
+        if (appIdempotency && args.idempotencyKey && idempotencyCache.has(args.idempotencyKey)) {
+          const cached = idempotencyCache.get(args.idempotencyKey);
+          result = {
+            content: [{ type: "text", text: JSON.stringify({ ...cached, replayed: true }) }],
+            structuredContent: { ...cached, replayed: true },
+          };
+        } else {
+          updateWrites += 1;
+          const out = {
+            accountId: args.accountId,
+            status: args.status,
+            overdueCents: args.overdueCents,
+            writeNumber: updateWrites,
+          };
+          if (appIdempotency && args.idempotencyKey) {
+            idempotencyCache.set(args.idempotencyKey, out);
+          }
+          result = {
+            content: [{ type: "text", text: JSON.stringify(out) }],
+            structuredContent: out,
+          };
+        }
       } else {
         result = { content: [{ type: "text", text: "ok" }] };
       }
