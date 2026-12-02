@@ -8,8 +8,10 @@ import {
   generateEd25519KeyPair,
   mountMcpServerOnExecutor,
   projectReceiptForModel,
+  resolveModelArgsToWireArgs,
   verifyEvidenceBundle,
   type AuthenticatedCaller,
+  type DataRef,
   type DescriptorBody,
   type IntentBody,
   type TrustStore,
@@ -727,13 +729,17 @@ test("MCP 2025-06-18 Bridge: DataRef dereferencing, PII handle isolation, and mo
       {
         name: "aggregate_revenue",
         title: "Aggregate revenue from customer rows",
-        description: "Computes total revenue from an array of customer rows.",
+        description: "Computes total revenue from an object containing customer rows.",
         inputSchema: {
           type: "object",
-          required: ["rows"],
+          required: ["payload"],
           properties: {
-            rows: { type: "array", items: { type: "object" } },
+            payload: { type: "object", required: ["rows"] },
           },
+        },
+        outputSchema: {
+          type: "object",
+          properties: { totalCents: { type: "integer" } },
         },
       },
     ],
@@ -750,7 +756,7 @@ test("MCP 2025-06-18 Bridge: DataRef dereferencing, PII handle isolation, and mo
         };
       }
       if (name === "aggregate_revenue") {
-        const payload = args.rows as { rows: Array<{ spendCents: number }> };
+        const payload = args.payload as { rows: Array<{ spendCents: number }> };
         receivedRowsCount = payload.rows.length;
         const totalCents = payload.rows.reduce((s, r) => s + r.spendCents, 0);
         return {
@@ -778,6 +784,17 @@ test("MCP 2025-06-18 Bridge: DataRef dereferencing, PII handle isolation, and mo
     },
   });
 
+  // Verify adapted wire schema uses anyOf (not oneOf) on object inputs and outputs
+  const hydratedAgg = env.executor.discoverSchema({
+    capabilityIds: ["crm.aggregate_revenue"],
+  });
+  assert.equal(hydratedAgg.ok, true);
+  const aggSchema = hydratedAgg.payload.schemas[0].descriptorBody;
+  const payloadProp = (aggSchema.inputSchema.properties as Record<string, any>).payload;
+  assert.ok(Array.isArray(payloadProp.anyOf));
+  assert.equal("oneOf" in payloadProp, false);
+  assert.ok(Array.isArray((aggSchema.outputSchema as any).anyOf));
+
   // 1. Export customers -> returned as DataRef handle (PII isolated from model projection)
   const expDigest = env.executor.getActiveDescriptorDigest("crm.export_customers")!;
   const expIntent: IntentBody = {
@@ -804,15 +821,19 @@ test("MCP 2025-06-18 Bridge: DataRef dereferencing, PII handle isolation, and mo
   assert.equal(modelJson.includes("customer0@example.com"), false);
   assert.equal(modelJson.includes("ref://"), true);
 
-  // 2. Pass DataRef directly to downstream MCP tool -> bridge dereferences inline for upstream MCP
-  const dataRef = expResp.payload.receipt.receiptBody.result!.data as any;
+  // 2. Runtime resolves model-facing short ref:// URI into complete DataRef before IntentBody
+  const dataRef = expResp.payload.receipt.receiptBody.result!.data as DataRef;
+  const knownRefs = new Map<string, DataRef>([[dataRef.uri, dataRef]]);
+  const wireArgs = resolveModelArgsToWireArgs({ payload: dataRef.uri }, knownRefs);
+  assert.deepEqual(wireArgs.payload, dataRef);
+
   const aggDigest = env.executor.getActiveDescriptorDigest("crm.aggregate_revenue")!;
   const aggIntent: IntentBody = {
     audience: env.executor.executorId,
     capabilityId: "crm.aggregate_revenue",
     descriptorDigest: aggDigest,
     idempotencyKey: null,
-    arguments: { rows: dataRef },
+    arguments: wireArgs,
     actor: env.caller,
   };
   const aggTok = env.authority.issueCapabilityToken({
@@ -830,4 +851,33 @@ test("MCP 2025-06-18 Bridge: DataRef dereferencing, PII handle isolation, and mo
   assert.equal(aggResp.ok, true);
   assert.equal(receivedRowsCount, 50);
   assert.equal(aggResp.payload.receipt.receiptBody.result?.totalCents, 50000);
+
+  // 3. Dereferenced payload violating original upstream schema is rejected before calling upstream MCP
+  const badRef = env.dataPlane.put({
+    sessionId: env.caller.sessionId,
+    bytes: Buffer.from(JSON.stringify({ wrongField: true })),
+    contentType: "application/json",
+    sensitivity: "internal",
+    summary: "Invalid object missing required rows field",
+    now: env.nowFn(),
+  });
+  const badIntent: IntentBody = {
+    ...aggIntent,
+    arguments: { payload: badRef },
+  };
+  const badTok = env.authority.issueCapabilityToken({
+    intentBody: badIntent,
+    effectClass: "read_only",
+    allowedDataRefs: [
+      { uri: badRef.uri, operations: ["read"], allowedSensitivities: ["internal"] },
+    ],
+    now: env.nowFn(),
+  });
+  const badResp = await env.executor.commit(
+    { intentBody: badIntent, capabilityToken: badTok },
+    env.caller
+  );
+  assert.equal(badResp.ok, false);
+  assert.equal(badResp.error.code, "EXECUTION_FAILED");
+  assert.match(badResp.error.message, /missing required property 'rows'/);
 });

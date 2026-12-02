@@ -65,8 +65,8 @@ function firstSentence(text: string): string {
 }
 
 /**
- * Wraps object/array/string input properties with `oneOf: [upstreamSchema, DataRef]`
- * so callers know a DataRef handle can be supplied without altering the upstream MCP server (§7.2).
+ * Wraps object/array/string input properties with `anyOf: [upstreamSchema, DataRef]`
+ * (using `anyOf` rather than `oneOf` because a DataRef object also matches `{"type":"object"}`).
  */
 export function advertiseDataRefInputs(
   inputSchema: Record<string, unknown>
@@ -83,7 +83,7 @@ export function advertiseDataRefInputs(
     const t = propSchema?.type;
     if (t === "array" || t === "object" || t === "string") {
       nextProps[key] = {
-        oneOf: [propSchema, { $ref: "aegwire://types/DataRef" }],
+        anyOf: [propSchema, { $ref: "aegwire://types/DataRef" }],
       };
     } else {
       nextProps[key] = propSchema;
@@ -94,6 +94,60 @@ export function advertiseDataRefInputs(
     ...inputSchema,
     properties: nextProps,
   };
+}
+
+export function advertiseDataRefOutput(
+  outputSchema: Record<string, unknown> | undefined
+): Record<string, unknown> | null {
+  if (!outputSchema) return null;
+  return {
+    anyOf: [
+      outputSchema,
+      {
+        type: "object",
+        required: ["data"],
+        properties: {
+          data: { $ref: "aegwire://types/DataRef" },
+        },
+      },
+    ],
+  };
+}
+
+function validateValueAgainstBasicSchema(
+  value: unknown,
+  schema: Record<string, unknown>,
+  fieldName: string
+): void {
+  const expectedType = schema.type;
+  if (expectedType === "array" && !Array.isArray(value)) {
+    throw new Error(
+      `Dereferenced argument '${fieldName}' failed upstream schema validation: expected array.`
+    );
+  }
+  if (
+    expectedType === "object" &&
+    (value === null || typeof value !== "object" || Array.isArray(value))
+  ) {
+    throw new Error(
+      `Dereferenced argument '${fieldName}' failed upstream schema validation: expected object.`
+    );
+  }
+  if (expectedType === "string" && typeof value !== "string") {
+    throw new Error(
+      `Dereferenced argument '${fieldName}' failed upstream schema validation: expected string.`
+    );
+  }
+  if (expectedType === "object" && Array.isArray(schema.required)) {
+    const obj = value as Record<string, unknown>;
+    for (const reqKey of schema.required) {
+      if (typeof reqKey === "string" && !(reqKey in obj)) {
+        throw new Error(
+          `Dereferenced argument '${fieldName}' missing required property '${reqKey}'.`
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -126,7 +180,7 @@ export function mapMcpToolToDescriptor(
     // Generic bridge cannot manufacture dry-run simulation (§7.3)
     simulationSupport: "unavailable",
     inputSchema: advertiseDataRefInputs(tool.inputSchema),
-    outputSchema: tool.outputSchema ?? null,
+    outputSchema: advertiseDataRefOutput(tool.outputSchema),
     upstreamAnnotations: tool.annotations
       ? { ...tool.annotations }
       : null,
@@ -165,7 +219,11 @@ export async function mountMcpServerOnExecutor(params: {
     executor.registerCapability({
       descriptorBody,
       execute: async (args, ctx) => {
-        // Dereference any DataRef arguments into inline values for upstream MCP tools/call
+        // Dereference any DataRef arguments and validate against original upstream inputSchema (§7.2)
+        const upstreamProps = (tool.inputSchema.properties ?? {}) as Record<
+          string,
+          Record<string, unknown>
+        >;
         const upstreamArgs: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(args)) {
           if (isDataRef(v)) {
@@ -174,11 +232,13 @@ export async function mountMcpServerOnExecutor(params: {
               throw new Error(`Missing resolved DataRef bytes for ${v.uri}`);
             }
             const text = bytes.toString("utf8");
-            if (v.contentType.includes("json")) {
-              upstreamArgs[k] = JSON.parse(text);
-            } else {
-              upstreamArgs[k] = text;
+            const decoded = v.contentType.includes("json")
+              ? JSON.parse(text)
+              : text;
+            if (upstreamProps[k]) {
+              validateValueAgainstBasicSchema(decoded, upstreamProps[k], k);
             }
+            upstreamArgs[k] = decoded;
           } else {
             upstreamArgs[k] = v;
           }

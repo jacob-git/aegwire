@@ -1,6 +1,7 @@
 import { isDataRef } from "./dataplane.js";
 import type {
   CapabilityIndexEntry,
+  DataRef,
   DescriptorBody,
   Receipt,
 } from "./types.js";
@@ -78,4 +79,36 @@ export function projectReceiptForModel(receipt: Receipt): ModelExecutionResult {
     output: projectedOutput,
     ...(rb.error ? { error: { code: rb.error.code, message: rb.error.message } } : {}),
   };
+}
+
+/**
+ * Resolves model-facing short `ref://` URI strings back into complete runtime DataRef
+ * objects BEFORE constructing IntentBody and computing intentDigest (§8).
+ */
+export function resolveModelArgsToWireArgs(
+  modelArgs: Record<string, unknown>,
+  knownRefs: Map<string, DataRef>
+): Record<string, unknown> {
+  const resolveVal = (val: unknown): unknown => {
+    if (typeof val === "string" && val.startsWith("ref://")) {
+      const full = knownRefs.get(val);
+      if (!full) {
+        throw new Error(`Unknown DataRef URI in model arguments: ${val}`);
+      }
+      return full;
+    }
+    if (Array.isArray(val)) {
+      return val.map(resolveVal);
+    }
+    if (val && typeof val === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        out[k] = resolveVal(v);
+      }
+      return out;
+    }
+    return val;
+  };
+
+  return resolveVal(modelArgs) as Record<string, unknown>;
 }
