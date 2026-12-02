@@ -10,6 +10,11 @@ import {
   isDataRef,
 } from "./dataplane.js";
 import { computeBytesDigest, computeCanonicalDigest } from "./jcs.js";
+import {
+  type DurableIdempotencyRecord,
+  MemoryStateStore,
+  type StateStore,
+} from "./store.js";
 import type {
   AuthenticatedCaller,
   CapabilityIndexEntry,
@@ -57,26 +62,12 @@ export interface CapabilityDefinition {
   ) => Promise<Record<string, unknown>>;
 }
 
-interface DurableIdempotencyRecord {
-  scopeKey: string;
-  principalId: string;
-  capabilityId: string;
-  idempotencyKey: string;
-  intentDigest: string;
-  descriptorDigest: string;
-  tokenId: string;
-  policyVersion: string;
-  state: "pending" | "committed" | "failed" | "outcome_unknown";
-  claimedAt: string;
-  receipt: Receipt | null;
-  expiresAtMs: number;
-}
-
 export interface ExecutorOptions {
   executorId: string;
   keyPair: Ed25519KeyPair;
   trustStore: TrustStore;
   dataPlane: DataPlaneStore;
+  store?: StateStore;
   isTokenRevoked?: (tokenId: string) => boolean;
   idempotencyRetentionSeconds?: number;
   now?: () => Date;
@@ -87,13 +78,12 @@ export class Executor {
   public readonly keyPair: Ed25519KeyPair;
   private readonly trustStore: TrustStore;
   private readonly dataPlane: DataPlaneStore;
+  private readonly store: StateStore;
   private readonly isTokenRevoked: (tokenId: string) => boolean;
   private readonly retentionMs: number;
   private readonly nowFn: () => Date;
 
   private readonly capabilities = new Map<string, CapabilityDefinition>();
-  private readonly idempotencyStore = new Map<string, DurableIdempotencyRecord>();
-  private readonly tokenUses = new Map<string, number>();
   private readonly resourceLocks = new Map<string, Promise<void>>();
 
   /**
@@ -107,6 +97,7 @@ export class Executor {
     this.keyPair = opts.keyPair;
     this.trustStore = opts.trustStore;
     this.dataPlane = opts.dataPlane;
+    this.store = opts.store ?? new MemoryStateStore();
     this.isTokenRevoked = opts.isTokenRevoked ?? (() => false);
     this.retentionMs = (opts.idempotencyRetentionSeconds ?? 86_400) * 1000;
     this.nowFn = opts.now ?? (() => new Date());
@@ -129,31 +120,28 @@ export class Executor {
   recoverPendingOnRestart(nowOverride?: Date): Receipt[] {
     const recoveredAt = (nowOverride ?? this.nowFn()).toISOString();
     const recovered: Receipt[] = [];
-    for (const rec of this.idempotencyStore.values()) {
-      if (rec.state === "pending") {
-        const receipt = this.signReceipt({
-          status: "outcome_unknown",
-          capabilityId: rec.capabilityId,
-          descriptorDigest: rec.descriptorDigest,
-          intentDigest: rec.intentDigest,
-          idempotencyKey: rec.idempotencyKey,
-          tokenId: rec.tokenId,
-          policyVersion: rec.policyVersion,
-          result: null,
-          error: {
-            code: "EXECUTION_FAILED",
-            message:
-              "Executor restarted while execution was pending; downstream outcome is unknown.",
-            retryable: false,
-          },
-          claimedAt: rec.claimedAt,
-          completedAt: null,
-          recoveredAt,
-        });
-        rec.state = "outcome_unknown";
-        rec.receipt = receipt;
-        recovered.push(receipt);
-      }
+    for (const rec of this.store.listPending()) {
+      const receipt = this.signReceipt({
+        status: "outcome_unknown",
+        capabilityId: rec.capabilityId,
+        descriptorDigest: rec.descriptorDigest,
+        intentDigest: rec.intentDigest,
+        idempotencyKey: rec.idempotencyKey,
+        tokenId: rec.tokenId,
+        policyVersion: rec.policyVersion,
+        result: null,
+        error: {
+          code: "EXECUTION_FAILED",
+          message:
+            "Executor restarted while execution was pending; downstream outcome is unknown.",
+          retryable: false,
+        },
+        claimedAt: rec.claimedAt,
+        completedAt: null,
+        recoveredAt,
+      });
+      this.store.updateRecord(rec.scopeKey, "outcome_unknown", receipt);
+      recovered.push(receipt);
     }
     return recovered;
   }
@@ -386,7 +374,7 @@ export class Executor {
         : null;
 
     if (scopeKey !== null) {
-      const existing = this.idempotencyStore.get(scopeKey);
+      const existing = this.store.getIdempotency(scopeKey);
       if (existing && existing.expiresAtMs > now.getTime()) {
         if (existing.intentDigest !== computedIntentDigest) {
           return this.errResponse("commit", {
@@ -480,35 +468,43 @@ export class Executor {
     }
 
     // 11. Atomic maxUses and pending claim
-    const used = this.tokenUses.get(tb.tokenId) ?? 0;
-    if (used >= tb.maxUses) {
+    const claimedAt = now.toISOString();
+    const durableRec: DurableIdempotencyRecord | null =
+      scopeKey !== null && intentBody.idempotencyKey !== null
+        ? {
+            scopeKey,
+            principalId: caller.principalId,
+            capabilityId: intentBody.capabilityId,
+            idempotencyKey: intentBody.idempotencyKey,
+            intentDigest: computedIntentDigest,
+            descriptorDigest: activeDigest,
+            tokenId: tb.tokenId,
+            policyVersion: tb.policyVersion,
+            state: "pending",
+            claimedAt,
+            receipt: null,
+            expiresAtMs: now.getTime() + this.retentionMs,
+          }
+        : null;
+
+    const claim = this.store.claimAtomic({
+      tokenId: tb.tokenId,
+      maxUses: tb.maxUses,
+      record: durableRec,
+    });
+    if (!claim.ok) {
+      if (claim.reason === "ALREADY_EXISTS") {
+        return this.errResponse("commit", {
+          code: "EXECUTION_IN_PROGRESS",
+          message: "Matching execution is currently in progress.",
+          retryable: true,
+        });
+      }
       return this.errResponse("commit", {
         code: "TOKEN_EXHAUSTED",
         message: "Capability token maxUses has been exhausted.",
         retryable: false,
       });
-    }
-
-    const claimedAt = now.toISOString();
-    this.tokenUses.set(tb.tokenId, used + 1);
-
-    let durableRec: DurableIdempotencyRecord | null = null;
-    if (scopeKey !== null && intentBody.idempotencyKey !== null) {
-      durableRec = {
-        scopeKey,
-        principalId: caller.principalId,
-        capabilityId: intentBody.capabilityId,
-        idempotencyKey: intentBody.idempotencyKey,
-        intentDigest: computedIntentDigest,
-        descriptorDigest: activeDigest,
-        tokenId: tb.tokenId,
-        policyVersion: tb.policyVersion,
-        state: "pending",
-        claimedAt,
-        receipt: null,
-        expiresAtMs: now.getTime() + this.retentionMs,
-      };
-      this.idempotencyStore.set(scopeKey, durableRec);
     }
 
     // Helper for post-pending durable failure receipts (§4.5.3)
@@ -532,8 +528,7 @@ export class Executor {
         recoveredAt: null,
       });
       if (durableRec) {
-        durableRec.state = "failed";
-        durableRec.receipt = receipt;
+        this.store.updateRecord(durableRec.scopeKey, "failed", receipt);
       }
       return this.errResponse("commit", wireErr, { replayed: false, receipt });
     };
@@ -615,8 +610,7 @@ export class Executor {
         });
 
         if (durableRec) {
-          durableRec.state = "committed";
-          durableRec.receipt = receipt;
+          this.store.updateRecord(durableRec.scopeKey, "committed", receipt);
         }
 
         return this.okResponse("commit", { replayed: false, receipt });
@@ -642,39 +636,32 @@ export class Executor {
 
     let found: DurableIdempotencyRecord | undefined;
     if (isAuditor) {
-      for (const rec of this.idempotencyStore.values()) {
-        if (
-          rec.capabilityId === payload.capabilityId &&
-          rec.idempotencyKey === payload.idempotencyKey &&
-          rec.expiresAtMs > now.getTime()
-        ) {
-          found = rec;
-          break;
-        }
-      }
+      found = this.store.findByCapabilityAndKey(
+        payload.capabilityId,
+        payload.idempotencyKey,
+        now.getTime()
+      );
     } else {
       const key = this.scopeKey(
         caller.principalId,
         payload.capabilityId,
         payload.idempotencyKey
       );
-      const rec = this.idempotencyStore.get(key);
+      const rec = this.store.getIdempotency(key);
       if (rec && rec.expiresAtMs > now.getTime()) {
         found = rec;
       } else {
-        // Check if another principal owns this key to return CALLER_MISMATCH
-        for (const other of this.idempotencyStore.values()) {
-          if (
-            other.capabilityId === payload.capabilityId &&
-            other.idempotencyKey === payload.idempotencyKey &&
-            other.expiresAtMs > now.getTime()
-          ) {
-            return this.errResponse("receipt.get", {
-              code: "CALLER_MISMATCH",
-              message: "Caller is not authorized to retrieve this receipt.",
-              retryable: false,
-            });
-          }
+        const other = this.store.findByCapabilityAndKey(
+          payload.capabilityId,
+          payload.idempotencyKey,
+          now.getTime()
+        );
+        if (other) {
+          return this.errResponse("receipt.get", {
+            code: "CALLER_MISMATCH",
+            message: "Caller is not authorized to retrieve this receipt.",
+            retryable: false,
+          });
         }
       }
     }

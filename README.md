@@ -27,13 +27,23 @@ Agent                   Authority (Policy/Approval)        Executor (Tool)      
 
 ## Quick Start
 
-Requires Node.js >= 22 (zero runtime dependencies; uses `node:crypto` Ed25519 and SHA-256).
+Requires Node.js >= 22 (zero runtime dependencies; uses built-in `node:crypto`, `node:http`, and `node:sqlite`).
 
 ```bash
 npm install
-npm test   # runs all 7 conformance categories + MCP 2025-06-18 bridge tests
+npm test       # runs all 7 conformance categories, MCP 2025-06-18 bridge, and SQLite/HTTP tests
+npm run demo   # runs the cross-process HTTP + SQLite durable demo locally
 npm run bench  # runs fair head-to-head benchmark vs MCP 2025-06-18
 ```
+
+*(Once published to npm, the demo will also be runnable directly via `npx aegwire demo`; until then, use `npm run demo` locally.)*
+
+### What `npm run demo` Demonstrates
+1. **Separate OS processes over HTTP:** Agent and Executor run in independent Node processes.
+2. **PII isolation with visible token measurements:** A ~197 KB PII export (~49,231 tokens if inlined) is projected to ~60 model tokens with 0 PII bytes in model context.
+3. **Token usage limits surviving restarts:** A `maxUses: 2` read token survives an Executor restart; the 3rd call fails with `TOKEN_EXHAUSTED`.
+4. **Restart-safe mutation replay:** Retrying a committed refund after an Executor restart returns `replayed: true` with 0 duplicate writes and passes offline Evidence Bundle verification.
+5. **Fail-closed crash recovery:** A hard Executor crash after a downstream write transitions `pending` to `outcome_unknown` on restart and prevents blind re-execution.
 
 ## Measured Benchmark (256 KB Chained PII Transfer)
 
@@ -59,7 +69,9 @@ Reproducible via `npm run bench`, comparing three strategies:
 
 - [x] v0.1 Wire Specification ([SPEC.md](./SPEC.md))
 - [x] Zero-dependency TypeScript Reference SDK (`src/`)
-- [x] 7-Category Conformance Test Suite (`tests/conformance.test.ts`)
+- [x] HTTP Transport (`src/http-transport.ts`) and `node:sqlite` Durable Store (`src/store.ts`)
+- [x] Cross-Process Durable Demo (`npm run demo`, `demo/`)
+- [x] 7-Category Conformance Test Suite + SQLite/HTTP Integration Tests (`tests/`)
 - [x] MCP `2025-06-18` Bridge Adapter (`src/mcp-bridge.ts`)
 - [x] Fair Head-to-Head Benchmark Suite (`bench/benchmark.ts`)
 

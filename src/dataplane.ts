@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { computeBytesDigest } from "./jcs.js";
 import type {
   AllowedDataRef,
@@ -60,6 +62,43 @@ export class DataPlaneStore {
     this.fetchCount += 1;
     const entry = this.objects.get(uri);
     return entry ? Buffer.from(entry.bytes) : null;
+  }
+}
+
+/**
+ * File-backed DataPlaneStore for cross-process demos and restart persistence.
+ */
+export class FileDataPlaneStore extends DataPlaneStore {
+  constructor(
+    private readonly dirPath: string,
+    host = "dp.local"
+  ) {
+    super(host);
+    mkdirSync(this.dirPath, { recursive: true });
+  }
+
+  override put(params: {
+    sessionId: string;
+    bytes: Buffer;
+    contentType: string;
+    sensitivity: Sensitivity;
+    summary: string;
+    ttlSeconds?: number;
+    now?: Date;
+  }): DataRef {
+    const ref = super.put(params);
+    const key = ref.uri.split("/").pop()!;
+    writeFileSync(join(this.dirPath, `${key}.bin`), params.bytes);
+    return ref;
+  }
+
+  override fetch(uri: string): Buffer | null {
+    const inMem = super.fetch(uri);
+    if (inMem) return inMem;
+    const key = uri.split("/").pop();
+    if (!key) return null;
+    const p = join(this.dirPath, `${key}.bin`);
+    return existsSync(p) ? readFileSync(p) : null;
   }
 }
 

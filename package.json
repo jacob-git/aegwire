@@ -6,6 +6,9 @@
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "bin": {
+    "aegwire": "./dist/src/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
@@ -15,8 +18,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test dist/tests/*.test.js",
-    "bench": "npm run build && node dist/bench/benchmark.js"
+    "test": "npm run build && node --no-warnings --test dist/tests/*.test.js",
+    "bench": "npm run build && node --no-warnings dist/bench/benchmark.js",
+    "demo": "npm run build && node --no-warnings dist/demo/run-demo.js"
   },
   "engines": {
     "node": ">=22.0.0"
