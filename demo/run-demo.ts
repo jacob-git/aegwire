@@ -125,7 +125,7 @@ export async function runDemo(): Promise<void> {
     if (!idx.ok) throw new Error("discoverIndex failed");
     const modelIdx = projectDiscoveryIndexForModel(idx.payload.capabilities);
     console.log(
-      `    discover.index -> ${modelIdx.length} capabilities (~${tokensOf(modelIdx)} model tokens, full schemas omitted)`
+      `    discover.index -> ${modelIdx.length} capabilities (~${tokensOf(modelIdx)} est. tokens [bytes/4], full schemas omitted)`
     );
 
     const schemas = await client.discoverSchema([
@@ -162,10 +162,10 @@ export async function runDemo(): Promise<void> {
     const modelReadView = projectReceiptForModel(read1.payload.receipt);
     console.log(`\n[2] Read #1 succeeded over HTTP (1 of 2 token uses consumed):`);
     console.log(
-      `    Raw PII payload in Data Plane: ${dataRef.byteLength.toLocaleString()} bytes (~${Math.ceil(dataRef.byteLength / 4).toLocaleString()} tokens if inlined)`
+      `    Raw fixture PII payload in Data Plane: ${dataRef.byteLength.toLocaleString()} bytes (~${Math.ceil(dataRef.byteLength / 4).toLocaleString()} est. tokens [bytes/4] if inlined)`
     );
     console.log(
-      `    Model context projection:      ${Buffer.byteLength(JSON.stringify(modelReadView), "utf8")} bytes (~${tokensOf(modelReadView)} tokens, 0 PII bytes leaked)`
+      `    Projected model context:               ${Buffer.byteLength(JSON.stringify(modelReadView), "utf8")} bytes (~${tokensOf(modelReadView)} est. tokens [bytes/4], 0 fixture PII bytes in projected context)`
     );
 
     // Restart Executor process to prove maxUses counter survives in SQLite

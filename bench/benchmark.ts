@@ -89,11 +89,11 @@ interface ScenarioMetrics {
   strategy: string;
   catalogSize: number;
   mode: "cold" | "warm";
-  modelTokens: number;
+  estModelTokens: number;
   wireBytes: number;
   roundTrips: number;
   latencyMs: number;
-  piiBytesInModel: number;
+  fixturePiiBytesInModel: number;
 }
 
 async function runScenario(
@@ -143,11 +143,11 @@ async function runScenario(
       strategy: "MCP 2025-06-18 (all-schemas, inline)",
       catalogSize,
       mode,
-      modelTokens,
+      estModelTokens: modelTokens,
       wireBytes,
       roundTrips: mode === "cold" ? 3 : 2,
       latencyMs: Number(latencyMs.toFixed(2)),
-      piiBytesInModel: piiPayload.byteLength * 2,
+      fixturePiiBytesInModel: piiPayload.byteLength * 2,
     });
   }
 
@@ -189,11 +189,11 @@ async function runScenario(
       strategy: "MCP 2025-06-18 (smart-cache + resource_link)",
       catalogSize,
       mode,
-      modelTokens,
+      estModelTokens: modelTokens,
       wireBytes,
       roundTrips: mode === "cold" ? 3 : 2,
       latencyMs: Number(latencyMs.toFixed(2)),
-      piiBytesInModel: 0,
+      fixturePiiBytesInModel: 0,
     });
   }
 
@@ -343,11 +343,11 @@ async function runScenario(
       strategy: "aegWire v0.1 (progressive + Ed25519 + ref://)",
       catalogSize,
       mode,
-      modelTokens,
+      estModelTokens: modelTokens,
       wireBytes,
       roundTrips,
       latencyMs: Number(latencyMs.toFixed(2)),
-      piiBytesInModel: 0,
+      fixturePiiBytesInModel: 0,
     });
   }
 
@@ -363,7 +363,8 @@ async function main() {
     ...(await runScenario(200, "warm", payloadBytes)),
   ];
 
-  console.log("=== aegWire v0.1 vs. MCP 2025-06-18 Benchmark (256 KB Chained PII Transfer) ===\n");
+  console.log("=== aegWire v0.1 vs. MCP 2025-06-18 Benchmark (256 KB Chained PII Fixture) ===");
+  console.log("Note: estModelTokens uses ceil(utf8Bytes / 4) as a BPE token estimate.\n");
   console.table(all);
 }
 

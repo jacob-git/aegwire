@@ -1,58 +1,27 @@
 # aegWire
 
-**Capability-scoped, reference-passing wire protocol for autonomous AI agents.**
+**Lower model-context overhead for agent workflows, with durable authorization and verifiable execution receipts.**
 
-`aegWire` is an open, zero-dependency TypeScript reference implementation and wire specification built around the [Agentic-Event-Governed (AEG)](https://jacobpallattu.com/architecture/aeg) architecture model. It defines a minimal, transport-agnostic contract across four independent roles (**Agent**, **Authority**, **Executor**, and **Data Plane**) and four wire primitives (`discover`, `simulate`, `commit`, `receipt`).
+`aegWire` is an open, zero-dependency TypeScript wire protocol and reference implementation built around the [Agentic-Event-Governed (AEG)](https://jacobpallattu.com/architecture/aeg) architecture model.
 
-## What aegWire Targets
+## Why aegWire
 
-1. **Progressive Capability Discovery (`discover.index` -> `discover.schema`):** Separates compact capability summaries from full JSON schemas so agents only hydrate schemas they actually use.
-2. **Authorized Pass-by-Reference Data Plane (`ref://`):** Passes bulk or marked sensitive (`pii`, `restricted`) payloads directly between authorized Executors via short-lived, session-bound, SHA-256-verified handles, with redaction rules for summaries, errors, and receipts.
-3. **Digest-Pinned, Audience-Bound Execution (`CapabilityToken`):** Binds single-use Ed25519-signed capabilities to the receiving `executorId`, transport-authenticated caller identity, canonical `DescriptorBody` digest (including natural-language descriptions), and canonical `IntentBody` digest. *(Note: digest pinning detects descriptor changes and post-approval parameter tampering; it does not prove that an unchanged tool implementation is benign.)*
-4. **Two-Phase Preview, Durable Idempotency, and Offline-Verifiable Receipts (`simulate` -> `commit` -> `receipt`):** Supports bound simulation preconditions enforced atomically with mutations, fail-closed crash recovery (`pending` -> `committed` | `failed` | `outcome_unknown`), and immutable Ed25519-signed receipts verifiable offline against an external Trust Store.
+Tool-calling agent workflows often pay two heavy efficiency taxes: loading full JSON schemas for every registered tool upfront, and shuttling large or sensitive payloads back through the LLM context between tool calls.
 
-## Core Wire Flow
+`aegWire` addresses model-context and wire efficiency first, and layers durable execution safety on the same four primitives (`discover`, `simulate`, `commit`, `receipt`):
 
-```text
-Agent                   Authority (Policy/Approval)        Executor (Tool)         Data Plane
-  |                                |                              |                     |
-  |--- 1. discover.index --------->|----------------------------->| (compact summaries) |
-  |--- 2. discover.schema -------->|----------------------------->| (on-demand schema)  |
-  |--- 3. simulate(intent) ------->|----------------------------->| (signed preview)    |
-  |--- 4. requestCapability ------>|                              |                     |
-  |<-- signed CapabilityToken -----|                              |                     |
-  |--- 5. commit(intent, token) -->|----------------------------->|-- authz + fetch --->|
-  |<-- { replayed, receipt } ------|------------------------------|                     |
-```
+1. **Progressive Capability Discovery (`discover.index` -> `discover.schema`):** Exposes compact capability summaries first and hydrates full JSON schemas only for selected tools, cutting cold discovery wire traffic when large catalogs are registered.
+2. **Pass-by-Reference Data Plane (`ref://`) and Model Context Projection:** Keeps bulk and marked sensitive (`pii`, `restricted`) payloads in a scoped Data Plane and projects only compact handle summaries into model context, keeping signatures, capability tokens, and receipt envelopes in the runtime.
+3. **Additional Capabilities (Durable Authorization and Receipts):** Adds Ed25519-signed, audience-bound, digest-pinned `CapabilityToken`s (detecting descriptor changes and post-approval parameter tampering, though not proving unchanged tool code is benign), two-phase `simulate` -> `commit` with atomic preconditions, `node:sqlite` durable idempotency and crash recovery (`outcome_unknown`), and offline-verifiable receipts against an external Trust Store.
 
-## Quick Start
+## Measured Benchmark (256 KB Chained PII Fixture)
 
-Requires Node.js >= 22 (zero runtime dependencies; uses built-in `node:crypto`, `node:http`, and `node:sqlite`).
-
-```bash
-npm install
-npm test       # runs all 7 conformance categories, MCP 2025-06-18 bridge, and SQLite/HTTP tests
-npm run demo   # runs the cross-process HTTP + SQLite durable demo locally
-npm run bench  # runs fair head-to-head benchmark vs MCP 2025-06-18
-```
-
-*(Once published to npm, the demo will also be runnable directly via `npx aegwire demo`; until then, use `npm run demo` locally.)*
-
-### What `npm run demo` Demonstrates
-1. **Separate OS processes over HTTP:** Agent and Executor run in independent Node processes.
-2. **PII isolation with visible token measurements:** A ~197 KB PII export (~49,231 tokens if inlined) is projected to ~60 model tokens with 0 PII bytes in model context.
-3. **Token usage limits surviving restarts:** A `maxUses: 2` read token survives an Executor restart; the 3rd call fails with `TOKEN_EXHAUSTED`.
-4. **Restart-safe mutation replay:** Retrying a committed refund after an Executor restart returns `replayed: true` with 0 duplicate writes and passes offline Evidence Bundle verification.
-5. **Fail-closed crash recovery:** A hard Executor crash after a downstream write transitions `pending` to `outcome_unknown` on restart and prevents blind re-execution.
-
-## Measured Benchmark (256 KB Chained PII Transfer)
-
-Reproducible via `npm run bench`, comparing three strategies:
-- **MCP 2025-06-18 (all-schemas, inline):** naive baseline exposing all tool schemas and passing payloads inline.
+Reproducible via `npm run bench`. Token counts are **estimates** computed as `ceil(utf8Bytes / 4)` alongside exact wire bytes. Comparing three strategies:
+- **MCP 2025-06-18 (all-schemas, inline):** exposes all tool schemas upfront and passes payloads inline.
 - **MCP 2025-06-18 (smart-cache + `resource_link`):** optimized MCP client caching `tools/list`, selectively exposing 2 tools to the model, and using `resource_link`.
 - **aegWire v0.1:** progressive discovery, Ed25519-signed capability tokens and receipts, bound `simulate` -> `commit`, `ref://` Data Plane, and strict model-context projection (`SPEC.md` §8).
 
-| Strategy | Catalog | Mode | Model Tokens | Wire Bytes | Round Trips | Latency (ms) | PII Bytes in Model |
+| Strategy | Catalog | Mode | Est. Model Tokens (`bytes/4`) | Wire Bytes | Round Trips | Latency (ms) | Fixture PII Bytes in Projected Context |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | MCP 2025-06-18 (all-schemas, inline) | 200 | cold | 195,562 | 782,241 | 3 | 2.98 | 513,902 |
 | MCP 2025-06-18 (smart-cache + `resource_link`) | 200 | cold | 551 | 186,554 | 3 | 0.20 | 0 |
@@ -62,10 +31,32 @@ Reproducible via `npm run bench`, comparing three strategies:
 | **aegWire v0.1** | **200** | **warm** | **453** | **6,860** | **3** | **1.20** | **0** |
 
 **What the numbers show honestly:**
-- **Where aegWire wins on efficiency:** On cold 200-tool discovery, `aegWire` cuts wire traffic by **~93.5%** even compared to a smart-caching MCP client (`12 KB` vs `186 KB`) because full schemas are never fetched unless selected. On warm runs, strict runtime-to-model projection keeps model context tokens lean (`453` vs `551`).
-- **Where aegWire pays an explicit cost:** On warm runs, Ed25519 signing, signed tokens/receipts, and bound `simulate` add **1 extra round trip**, **~6.5 KB** of wire bytes, and **~1 ms** of local CPU latency. In exchange, `aegWire` enforces protocol-level rug-pull detection, intent binding, atomic preconditions, durable idempotency, and offline-verifiable receipts.
+- **Where aegWire wins:** On cold 200-tool discovery, `aegWire` cuts wire traffic by **~93.5%** even compared to a smart-caching MCP client (`12 KB` vs `186 KB`) because full schemas are never fetched unless selected. On warm runs, strict runtime-to-model projection keeps estimated model context tokens lean (`453` vs `551`) with 0 fixture PII bytes in the projected model context.
+- **Where aegWire pays an explicit cost:** On warm runs, Ed25519 signing, signed tokens/receipts, and bound `simulate` add **1 extra round trip**, **~6.5 KB** of wire bytes, and **~1 ms** of local CPU latency in exchange for protocol-level rug-pull detection, intent binding, atomic preconditions, durable idempotency, and offline-verifiable receipts.
 
-## Status
+## Quick Start
+
+Requires **Node.js >= 22.5.0** (zero runtime dependencies; uses built-in `node:crypto`, `node:http`, and `node:sqlite`).
+
+```bash
+npm install
+npm test       # runs all 7 conformance categories, MCP 2025-06-18 bridge, and SQLite/HTTP tests
+npm run demo   # runs the cross-process HTTP + SQLite durable demo locally
+npm run bench  # runs fair head-to-head benchmark vs MCP 2025-06-18
+```
+
+*(Once published to npm, the demo will also be runnable via `npx aegwire demo`; until then, use `npm run demo` locally.)*
+
+### What `npm run demo` Demonstrates
+1. **Separate OS processes over HTTP:** Agent and Executor run in independent Node processes.
+2. **Fixture PII isolation with visible token estimates:** A ~197 KB PII fixture (~49,231 est. tokens if inlined) projects to ~60 est. model tokens (`bytes/4`) with 0 fixture PII bytes in the projected model context.
+3. **Token usage limits surviving restarts:** A `maxUses: 2` read token survives an Executor restart; the 3rd call fails with `TOKEN_EXHAUSTED`.
+4. **Restart-safe mutation replay:** Retrying a committed refund after an Executor restart returns `replayed: true` with 0 duplicate writes and passes offline Evidence Bundle verification.
+5. **Fail-closed crash recovery:** A hard Executor crash after a downstream write transitions `pending` to `outcome_unknown` on restart and prevents blind re-execution.
+
+## Specification and Status
+
+Read the full v0.1 specification in [SPEC.md](./SPEC.md).
 
 - [x] v0.1 Wire Specification ([SPEC.md](./SPEC.md))
 - [x] Zero-dependency TypeScript Reference SDK (`src/`)
