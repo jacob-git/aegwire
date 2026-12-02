@@ -36,7 +36,7 @@ Reproducible via `npm run bench`. Token counts are **estimates** computed as `ce
 
 ## Quick Start
 
-Requires **Node.js >= 22.5.0** (zero runtime dependencies; uses built-in `node:crypto`, `node:http`, and `node:sqlite`).
+Requires **Node.js `^22.13.0 || >=24.0.0`** (zero runtime dependencies; uses flag-free built-in `node:crypto`, `node:http`, and `node:sqlite`).
 
 ```bash
 npm install
