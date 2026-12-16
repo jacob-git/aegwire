@@ -113,6 +113,7 @@ export async function startRealMcpHttpServer({
   const fixture = buildFixtureInvoices();
   const resources = new Map();
   const idempotencyCache = new Map();
+  const accountStates = new Map();
   let updateWrites = 0;
 
   const server = createServer(async (req, res) => {
@@ -175,19 +176,26 @@ export async function startRealMcpHttpServer({
         if (typeof payload === "string" && payload.startsWith("mcp://")) {
           payload = resources.get(payload);
         }
-        const overdue = payload.rows.filter(
-          (r) => r.accountId === args.accountId && r.overdue
-        );
-        const totalOverdueCents = overdue.reduce((s, r) => s + r.amountCents, 0);
-        const out = {
-          accountId: args.accountId,
-          overdueCount: overdue.length,
-          totalOverdueCents,
-        };
-        result = {
-          content: [{ type: "text", text: JSON.stringify(out) }],
-          structuredContent: out,
-        };
+        if (!payload || !Array.isArray(payload.rows)) {
+          result = {
+            isError: true,
+            content: [{ type: "text", text: JSON.stringify({ error: "Invalid invoices payload" }) }],
+          };
+        } else {
+          const overdue = payload.rows.filter(
+            (r) => r.accountId === args.accountId && r.overdue
+          );
+          const totalOverdueCents = overdue.reduce((s, r) => s + r.amountCents, 0);
+          const out = {
+            accountId: args.accountId,
+            overdueCount: overdue.length,
+            totalOverdueCents,
+          };
+          result = {
+            content: [{ type: "text", text: JSON.stringify(out) }],
+            structuredContent: out,
+          };
+        }
       } else if (name === "billing_update_account_status") {
         if (appIdempotency && args.idempotencyKey && idempotencyCache.has(args.idempotencyKey)) {
           const cached = idempotencyCache.get(args.idempotencyKey);
@@ -203,6 +211,7 @@ export async function startRealMcpHttpServer({
             overdueCents: args.overdueCents,
             writeNumber: updateWrites,
           };
+          accountStates.set(args.accountId, out);
           if (appIdempotency && args.idempotencyKey) {
             idempotencyCache.set(args.idempotencyKey, out);
           }
@@ -232,6 +241,7 @@ export async function startRealMcpHttpServer({
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     getUpdateWrites: () => updateWrites,
+    getAccountState: (accountId) => accountStates.get(accountId) ?? null,
     close: () => new Promise((r) => server.close(r)),
   };
 }

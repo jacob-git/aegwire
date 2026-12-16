@@ -34,7 +34,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --no-warnings --test dist/tests/*.test.js",
+    "test": "npm run build && node --no-warnings --test dist/tests/*.test.js examples/real-agent-comparison/*.test.mjs",
     "bench": "npm run build && node --no-warnings dist/bench/benchmark.js",
     "demo": "npm run build && node --no-warnings dist/demo/run-demo.js",
     "prepublishOnly": "npm run typecheck && npm test"

@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node --no-warnings run-comparison.mjs"
+    "start": "node --no-warnings run-comparison.mjs",
+    "test": "node --no-warnings --test run-comparison.test.mjs"
   },
   "dependencies": {
     "@pallattu/aegwire": "^0.1.0"
